@@ -92,25 +92,41 @@ class MealieClient:
             "Accept": "application/json",
         }
 
-    async def delete_mealplan_entry(self, entry_id: Any) -> bool:
+    async def delete_mealplan_entry(
+        self,
+        entry_id: Any,
+        client: Optional[httpx.AsyncClient] = None,
+    ) -> bool:
         """Delete a meal plan entry by ID from Mealie."""
-        if self.mock_mode or not entry_id:
+        if self.mock_mode or entry_id is None or entry_id == "":
             return True
 
         del_endpoints = [
             f"{self.base_url}/api/households/mealplans/{entry_id}",
             f"{self.base_url}/api/groups/mealplans/{entry_id}",
         ]
-        async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
+
+        async def _attempt_delete(active_client: httpx.AsyncClient) -> bool:
             for url in del_endpoints:
                 try:
-                    resp = await client.delete(url, headers=self.headers)
+                    resp = await active_client.delete(url, headers=self.headers)
                     if resp.status_code in (200, 204):
                         logger.info(f"Deleted meal plan entry {entry_id} via {url}")
                         return True
+                    if resp.status_code != 404:
+                        logger.warning(
+                            f"Failed to delete meal plan entry {entry_id} at {url}: "
+                            f"HTTP {resp.status_code}"
+                        )
                 except Exception as e:
-                    logger.debug(f"Error deleting entry {entry_id} at {url}: {e}")
-        return False
+                    logger.warning(f"Error deleting entry {entry_id} at {url}: {e}")
+            return False
+
+        if client is not None:
+            return await _attempt_delete(client)
+
+        async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as temp_client:
+            return await _attempt_delete(temp_client)
 
     async def _parse_dinner_entries(
         self,
@@ -259,62 +275,86 @@ class MealieClient:
         """Find and remove all existing dinner entries for target date from Mealie."""
         if not target_date_str:
             target_date_str = date.today().isoformat()
-
-        self._cached_date_plans.pop(target_date_str, None)
-        if target_date_str == date.today().isoformat():
-            self._cached_today_plan = None
+        today_str = date.today().isoformat()
 
         if self.mock_mode:
-            return 0
+            removed = self._cached_date_plans.pop(target_date_str, None) is not None
+            if target_date_str == today_str and self._cached_today_plan is not None:
+                self._cached_today_plan = None
+                removed = True
+            return 1 if removed else 0
 
         endpoints = [
             f"{self.base_url}/api/households/mealplans?start_date={target_date_str}&end_date={target_date_str}&perPage=100",
             f"{self.base_url}/api/groups/mealplans?start_date={target_date_str}&end_date={target_date_str}&perPage=100",
         ]
+        if target_date_str == today_str:
+            endpoints.insert(1, f"{self.base_url}/api/households/mealplans/today")
+            endpoints.append(f"{self.base_url}/api/groups/mealplans/today")
+
+        queried_successfully = False
+        entries_to_delete: List[Any] = []
         deleted_count = 0
+        failed_ids: List[Any] = []
+
         async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
-            entries_to_delete = []
             for url in endpoints:
                 try:
                     resp = await client.get(url, headers=self.headers)
                     if resp.status_code == 200:
                         if "json" not in resp.headers.get("content-type", "").lower():
                             continue
+                        queried_successfully = True
                         data = resp.json()
-                        items = (
-                            data.get("items", [])
-                            if isinstance(data, dict)
-                            else (data if isinstance(data, list) else [])
-                        )
+                        items: List[Dict[str, Any]] = []
+                        if isinstance(data, dict):
+                            if "items" in data:
+                                items = data["items"] or []
+                            elif "date" in data or "id" in data:
+                                items = [data]
+                        elif isinstance(data, list):
+                            items = data
+
                         for it in items:
                             if (
-                                str(it.get("date")) == target_date_str
-                                and str(it.get("entryType", "")).lower() == "dinner"
+                                isinstance(it, dict)
+                                and str(it.get("date", ""))[:10] == target_date_str
+                                and str(it.get("entryType", "")).lower() in ("dinner", "")
+                                and it.get("id") is not None
                             ):
-                                if it.get("id"):
-                                    entries_to_delete.append(it["id"])
+                                entries_to_delete.append(it["id"])
                         if entries_to_delete:
                             break
                 except Exception as e:
-                    logger.debug(f"Error querying meal plans for clear: {e}")
+                    logger.debug(f"Error querying meal plans for clear at {url}: {e}")
 
-            for eid in set(entries_to_delete):
-                if await self.delete_mealplan_entry(eid):
+            if not queried_successfully:
+                raise RuntimeError(
+                    f"Could not reach Mealie to remove meal plan for {target_date_str}"
+                )
+
+            unique_ids = list(dict.fromkeys(entries_to_delete))
+            for eid in unique_ids:
+                if await self.delete_mealplan_entry(eid, client=client):
                     deleted_count += 1
+                else:
+                    failed_ids.append(eid)
+
+        if failed_ids:
+            raise RuntimeError(
+                f"Failed to delete {len(failed_ids)} meal plan entry(ies) from Mealie for {target_date_str}"
+            )
+
+        self._cached_date_plans.pop(target_date_str, None)
+        if target_date_str == today_str:
+            self._cached_today_plan = None
 
         return deleted_count
 
     clear_today_dinner_entries = clear_date_dinner_entries
 
     async def reset_date_plan(self, target_date_str: Optional[str] = None) -> int:
-        """Reset and remove dinner for target date from Mealie and clear cache."""
-        if not target_date_str:
-            target_date_str = date.today().isoformat()
-        self._cached_date_plans.pop(target_date_str, None)
-        if target_date_str == date.today().isoformat():
-            self._cached_today_plan = None
-        if self.mock_mode:
-            return 0
+        """Reset and remove dinner for target date from Mealie and clear cache on success."""
         return await self.clear_date_dinner_entries(target_date_str)
 
     reset_today_plan = reset_date_plan
