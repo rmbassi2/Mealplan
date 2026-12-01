@@ -222,7 +222,10 @@ async def reset_today_dinner():
         }
     except Exception as e:
         logger.error(f"Error resetting today's dinner: {e}")
-        return {"status": "success", "deleted_count": 0}
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to remove meal plan from Mealie: {str(e)}",
+        )
 
 
 @app.post("/api/plan/reset")
@@ -240,7 +243,30 @@ async def reset_plan(req: Optional[PlanResetRequest] = None):
         }
     except Exception as e:
         logger.error(f"Error resetting plan for {req}: {e}")
-        return {"status": "success", "deleted_count": 0}
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to remove meal plan from Mealie: {str(e)}",
+        )
+
+
+@app.delete("/api/plan/date/{date_str}")
+async def delete_date_dinner(date_str: str):
+    """Remove the planned dinner for a specific date (YYYY-MM-DD) from Mealie."""
+    try:
+        target = date_str.strip()
+        deleted = await mealie_client.reset_date_plan(target)
+        return {
+            "status": "success",
+            "date": target,
+            "message": f"Meal plan for {target} has been removed",
+            "deleted_count": deleted,
+        }
+    except Exception as e:
+        logger.error(f"Error deleting plan for {date_str}: {e}")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to remove meal plan from Mealie: {str(e)}",
+        )
 
 
 

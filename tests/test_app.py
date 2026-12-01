@@ -637,4 +637,191 @@ async def test_plan_reset_with_target_date_key():
         assert resp.json()["date"] == target
 
 
+@pytest.mark.anyio
+async def test_delete_plan_date_endpoint():
+    """Verify DELETE /api/plan/date/{date_str} removes a locked-in meal and side dish."""
+    target = "2026-12-26"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        choose_resp = await client.post(
+            "/api/choose",
+            json={
+                "recipe_id": "e4b1a8d0-2f9b-4b11-9e73-1a2b3c4d5e01",
+                "side_recipe_id": "side-e4b1-001",
+                "target_date": target,
+            },
+        )
+        assert choose_resp.status_code == 200
+
+        check_before = await client.get(f"/api/plan/date/{target}")
+        assert check_before.status_code == 200
+        assert check_before.json()["has_plan"] is True
+
+        del_resp = await client.delete(f"/api/plan/date/{target}")
+        assert del_resp.status_code == 200
+        del_data = del_resp.json()
+        assert del_data["status"] == "success"
+        assert del_data["date"] == target
+        assert del_data["deleted_count"] >= 1
+
+        check_after = await client.get(f"/api/plan/date/{target}")
+        assert check_after.status_code == 200
+        assert check_after.json()["has_plan"] is False
+
+
+@pytest.mark.anyio
+async def test_clear_date_dinner_entries_live_mealie_deletes_only_dinner_and_empty_type(monkeypatch):
+    """Verify live Mealie cleanup deletes dinner/empty entryTypes for target date only and clears cache."""
+    from app.mealie_client import MealieClient
+    import httpx
+
+    client = MealieClient()
+    monkeypatch.setattr(client, "mock_mode", False)
+    monkeypatch.setattr(client, "base_url", "http://fake-mealie")
+    monkeypatch.setattr(client, "token", "fake-token")
+
+    target_date = "2026-12-15"
+    client._cached_date_plans[target_date] = {"date": target_date, "dish_name": "Cached Meal"}
+
+    mealie_items = [
+        {"id": 101, "date": f"{target_date}T00:00:00", "entryType": "dinner", "title": "Main"},
+        {"id": 102, "date": target_date, "entryType": "dinner", "title": "Side: Salad"},
+        {"id": 103, "date": target_date, "entryType": "", "title": "Custom Dinner"},
+        {"id": 104, "date": target_date, "entryType": "breakfast", "title": "Oatmeal"},
+        {"id": 105, "date": "2026-12-16", "entryType": "dinner", "title": "Tomorrow Dinner"},
+    ]
+    deleted_urls = []
+
+    async def mock_get(self, url, **kwargs):
+        return httpx.Response(200, json={"items": mealie_items})
+
+    async def mock_delete(self, url, **kwargs):
+        deleted_urls.append(url)
+        return httpx.Response(204)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", mock_get)
+    monkeypatch.setattr(httpx.AsyncClient, "delete", mock_delete)
+
+    deleted_count = await client.clear_date_dinner_entries(target_date)
+    assert deleted_count == 3
+    assert len(deleted_urls) == 3
+    assert any(u.endswith("/101") for u in deleted_urls)
+    assert any(u.endswith("/102") for u in deleted_urls)
+    assert any(u.endswith("/103") for u in deleted_urls)
+    assert not any(u.endswith("/104") for u in deleted_urls)
+    assert not any(u.endswith("/105") for u in deleted_urls)
+    assert target_date not in client._cached_date_plans
+
+
+@pytest.mark.anyio
+async def test_plan_reset_returns_502_on_mealie_failure(monkeypatch):
+    """Verify reset/delete endpoints return 502 and preserve local cache when Mealie fails."""
+    from datetime import date
+    from app.mealie_client import mealie_client
+    import httpx
+
+    target_date = date.today().isoformat()
+    cached_plan = {"date": target_date, "dish_name": "Locked Meal"}
+
+    monkeypatch.setattr(mealie_client, "mock_mode", False)
+    monkeypatch.setattr(mealie_client, "base_url", "http://fake-mealie")
+    monkeypatch.setattr(mealie_client, "token", "fake-token")
+    monkeypatch.setitem(mealie_client._cached_date_plans, target_date, cached_plan)
+    monkeypatch.setattr(mealie_client, "_cached_today_plan", cached_plan)
+
+    # Case A: Mealie GET fails
+    async def mock_get_fail(self, url, **kwargs):
+        return httpx.Response(503, json={"detail": "Mealie unavailable"})
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", mock_get_fail)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for method, path, body in [
+            ("POST", "/api/plan/reset", {"target_date": target_date}),
+            ("POST", "/api/reset-today", None),
+            ("DELETE", f"/api/plan/date/{target_date}", None),
+        ]:
+            resp = await client.request(method, path, json=body)
+            assert resp.status_code == 502
+            assert target_date in mealie_client._cached_date_plans
+            assert mealie_client._cached_today_plan == cached_plan
+
+    # Case B: Mealie GET succeeds, DELETE fails
+    async def mock_get_ok(self, url, **kwargs):
+        return httpx.Response(
+            200,
+            json={"items": [{"id": 55, "date": target_date, "entryType": "dinner"}]},
+        )
+
+    async def mock_delete_fail(self, url, **kwargs):
+        return httpx.Response(500, text="Internal Server Error")
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", mock_get_ok)
+    monkeypatch.setattr(httpx.AsyncClient, "delete", mock_delete_fail)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for method, path, body in [
+            ("POST", "/api/plan/reset", {"target_date": target_date}),
+            ("POST", "/api/reset-today", None),
+            ("DELETE", f"/api/plan/date/{target_date}", None),
+        ]:
+            resp = await client.request(method, path, json=body)
+            assert resp.status_code == 502
+            assert target_date in mealie_client._cached_date_plans
+            assert mealie_client._cached_today_plan == cached_plan
+
+
+def test_index_html_confirmation_view_structure():
+    """Verify static/index.html has balanced tags and confirmation actions sit outside #confirmSideCard."""
+    from html.parser import HTMLParser
+    from pathlib import Path
+
+    VOID_TAGS = {
+        "area", "base", "br", "col", "embed", "hr", "img",
+        "input", "link", "meta", "param", "source", "track", "wbr",
+    }
+
+    class StructureParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.stack = []
+            self.mismatches = []
+            self.ancestors_by_id = {}
+
+        def handle_starttag(self, tag, attrs):
+            if tag in VOID_TAGS:
+                return
+            attr_map = dict(attrs)
+            el_id = attr_map.get("id")
+            if el_id:
+                self.ancestors_by_id[el_id] = [item[1] for item in self.stack if item[1]]
+            self.stack.append((tag, el_id, self.getpos()[0]))
+
+        def handle_endtag(self, tag):
+            if tag in VOID_TAGS:
+                return
+            if self.stack and self.stack[-1][0] == tag:
+                self.stack.pop()
+            else:
+                self.mismatches.append((tag, self.getpos()[0], list(self.stack[-3:])))
+                for i in range(len(self.stack) - 1, -1, -1):
+                    if self.stack[i][0] == tag:
+                        del self.stack[i:]
+                        break
+
+    html_text = Path("static/index.html").read_text(encoding="utf-8")
+    parser = StructureParser()
+    parser.feed(html_text)
+
+    assert parser.mismatches == []
+    assert parser.stack == []
+
+    for btn_id in ("confirmClearDateBtn", "confirmChangeDinnerBtn", "confirmRemovePrompt"):
+        ancestors = parser.ancestors_by_id[btn_id]
+        assert "confirmationView" in ancestors
+        assert "confirmSideCard" not in ancestors
+
+    assert "votingView" not in parser.ancestors_by_id["errorBanner"]
+
+
+
 

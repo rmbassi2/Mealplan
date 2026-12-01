@@ -176,6 +176,18 @@
       </div>
     </div>
 
+    <!-- Alert / Status Banners (visible across all views) -->
+    <div id="errorBanner" class="hidden mb-4 p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-start space-x-2">
+      <span class="text-base">⚠️</span>
+      <div class="flex-1" id="errorMessage">Unable to reach Mealie.</div>
+      <button onclick="hideError()" class="text-rose-500 hover:text-rose-700 font-bold ml-1">✕</button>
+    </div>
+    <div id="statusBanner" class="hidden mb-4 p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 flex items-start space-x-2">
+      <span class="text-base">✓</span>
+      <div class="flex-1 font-medium" id="statusMessage">Meal plan updated.</div>
+      <button onclick="hideStatus()" class="text-emerald-600 hover:text-emerald-800 font-bold ml-1">✕</button>
+    </div>
+
     <!-- View: Voting Form -->
     <div id="votingView" class="space-y-5">
 
@@ -190,13 +202,6 @@
             <!-- Filter pills will be rendered by JavaScript -->
           </div>
         </div>
-      </div>
-
-      <!-- Alert / Status Banner if any -->
-      <div id="errorBanner" class="hidden p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-start space-x-2">
-        <span class="text-base">⚠️</span>
-        <div class="flex-1" id="errorMessage">Unable to reach Mealie.</div>
-        <button onclick="hideError()" class="text-rose-500 hover:text-rose-700 font-bold ml-1">✕</button>
       </div>
 
       <!-- Options Container (Skeletons or Recipe Cards) -->
@@ -565,6 +570,8 @@
             </div>
           </div>
         </div>
+      </div>
+
       <!-- Missing Ingredient Shopping Card (if 1 item was missing) -->
       <div id="confirmMissingShoppingCard" class="hidden bg-amber-50 rounded-2xl p-4 border border-amber-200/90 shadow-sm text-left space-y-2 mx-1">
         <div class="flex items-center justify-between">
@@ -592,9 +599,11 @@
         <div class="flex items-center space-x-2">
           <button 
             id="confirmClearDateBtn"
-            onclick="clearCurrentDatePlan()" 
-            class="flex-1 py-2.5 px-3 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 rounded-xl transition-colors border border-rose-200/80">
-            ✕ Clear this dinner
+            type="button"
+            onclick="requestClearCurrentDatePlan()" 
+            title="Remove this locked-in dinner from Mealie"
+            class="flex-1 py-2.5 px-3 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 rounded-xl transition-colors border border-rose-200/80 disabled:opacity-60 disabled:cursor-not-allowed">
+            🗑️ Remove locked-in meal
           </button>
           <button 
             id="confirmNextDayBtn"
@@ -603,6 +612,27 @@
             <span>Next open day</span>
             <span>→</span>
           </button>
+        </div>
+        <div id="confirmRemovePrompt" class="hidden p-3 rounded-xl bg-rose-50 border border-rose-200/90 text-left space-y-2">
+          <p id="confirmRemovePromptText" class="text-xs font-semibold text-rose-900">
+            Remove this meal from Mealie?
+          </p>
+          <div class="flex items-center space-x-2">
+            <button
+              id="confirmRemoveYesBtn"
+              type="button"
+              onclick="confirmClearCurrentDatePlan()"
+              class="flex-1 py-2 px-3 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 active:bg-rose-800 disabled:opacity-60 disabled:cursor-not-allowed rounded-lg transition-colors">
+              Yes, remove
+            </button>
+            <button
+              id="confirmRemoveCancelBtn"
+              type="button"
+              onclick="cancelClearCurrentDatePlan()"
+              class="flex-1 py-2 px-3 text-xs font-semibold text-stone-700 bg-white hover:bg-stone-100 disabled:opacity-60 rounded-lg border border-stone-200 transition-colors">
+              Cancel
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -862,6 +892,7 @@
     let sideSkipped = false;
 
     let isSubmitting = false;
+    let isClearingPlan = false;
     let urlDebounceTimeout = null;
     let sideUrlDebounceTimeout = null;
 
@@ -950,6 +981,9 @@
 
     const errorBanner = document.getElementById('errorBanner');
     const errorMessage = document.getElementById('errorMessage');
+    const statusBanner = document.getElementById('statusBanner');
+    const statusMessage = document.getElementById('statusMessage');
+    let statusBannerTimer = null;
     const dateSubtitle = document.getElementById('dateSubtitle');
     const mainHeaderTitle = document.getElementById('mainHeaderTitle');
     const mainHeaderSubtitle = document.getElementById('mainHeaderSubtitle');
@@ -1073,6 +1107,7 @@
         showConfirmation(day.plan);
       } else {
         // No plan yet: switch to voting view
+        cancelClearCurrentDatePlan();
         confirmationView.classList.add('hidden');
         sideView.classList.add('hidden');
         votingView.classList.remove('hidden');
@@ -1204,7 +1239,7 @@
                 <button onclick="handleModalSelectDay('${day.date}')" class="px-2.5 py-1 text-xs font-bold text-stone-700 bg-stone-100 hover:bg-stone-200 rounded-lg transition-colors">
                   View
                 </button>
-                <button onclick="clearDatePlanFromModal('${day.date}')" title="Clear this dinner" class="w-7 h-7 flex items-center justify-center text-xs font-bold text-rose-600 bg-rose-50 hover:bg-rose-100 rounded-lg transition-colors">
+                <button onclick="clearDatePlanFromModal('${day.date}', this)" title="Remove this locked-in dinner" class="w-7 h-7 flex items-center justify-center text-xs font-bold text-rose-600 bg-rose-50 hover:bg-rose-100 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors">
                   ✕
                 </button>
               </div>
@@ -1253,6 +1288,7 @@
     }
 
     function resetCurrentDateVoting() {
+      cancelClearCurrentDatePlan();
       confirmationView.classList.add('hidden');
       sideView.classList.add('hidden');
       votingView.classList.remove('hidden');
@@ -1279,50 +1315,142 @@
       }
     }
 
+    function requestClearCurrentDatePlan() {
+      if (isClearingPlan) return;
+      const promptEl = document.getElementById('confirmRemovePrompt');
+      const clearBtn = document.getElementById('confirmClearDateBtn');
+      if (promptEl) promptEl.classList.remove('hidden');
+      if (clearBtn) clearBtn.classList.add('ring-2', 'ring-rose-300');
+    }
+
+    function cancelClearCurrentDatePlan() {
+      const promptEl = document.getElementById('confirmRemovePrompt');
+      const clearBtn = document.getElementById('confirmClearDateBtn');
+      if (promptEl) promptEl.classList.add('hidden');
+      if (clearBtn) clearBtn.classList.remove('ring-2', 'ring-rose-300');
+    }
+
+    async function confirmClearCurrentDatePlan() {
+      await clearCurrentDatePlan();
+    }
+
     async function clearCurrentDatePlan() {
+      if (isClearingPlan) return;
+      isClearingPlan = true;
+
       const dateToClear = selectedDate;
       const todayIso = getLocalDateString();
-      if (dateToClear === todayIso) {
-        try {
-          localStorage.removeItem('dinnerDeciderToday');
-        } catch (e) {}
+      const isToday = (dateToClear === todayIso);
+      const dayName = getDayName(dateToClear);
+      const clearBtn = document.getElementById('confirmClearDateBtn');
+      const yesBtn = document.getElementById('confirmRemoveYesBtn');
+      const cancelBtn = document.getElementById('confirmRemoveCancelBtn');
+
+      if (clearBtn) {
+        clearBtn.disabled = true;
+        clearBtn.textContent = 'Removing...';
       }
+      if (yesBtn) {
+        yesBtn.disabled = true;
+        yesBtn.textContent = 'Removing...';
+      }
+      if (cancelBtn) cancelBtn.disabled = true;
 
       try {
-        await fetch('/api/plan/reset', {
+        const res = await fetch('/api/plan/reset', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ target_date: dateToClear }),
         });
+
+        let data = null;
+        try {
+          data = await res.json();
+        } catch (e) {}
+
+        if (!res.ok) {
+          throw new Error((data && (data.detail || data.message)) || 'Failed to remove meal plan from Mealie');
+        }
+
+        if (isToday) {
+          try {
+            localStorage.removeItem('dinnerDeciderToday');
+          } catch (e) {}
+        }
+
+        cancelClearCurrentDatePlan();
+        hideError();
+        await loadWeekPlan();
+        resetCurrentDateVoting();
+        showStatus(isToday ? "Tonight's meal removed from Mealie." : "Planned meal removed from Mealie.");
       } catch (err) {
         console.error('Error resetting date plan:', err);
+        showError(err.message || 'Failed to remove meal plan from Mealie.');
+      } finally {
+        isClearingPlan = false;
+        if (clearBtn) {
+          clearBtn.disabled = false;
+          clearBtn.textContent = isToday
+            ? '🗑️ Remove locked-in meal'
+            : `🗑️ Remove ${dayName}'s meal`;
+        }
+        if (yesBtn) {
+          yesBtn.disabled = false;
+          yesBtn.textContent = 'Yes, remove';
+        }
+        if (cancelBtn) cancelBtn.disabled = false;
       }
-
-      await loadWeekPlan();
-      resetCurrentDateVoting();
     }
 
-    async function clearDatePlanFromModal(dateStr) {
+    async function clearDatePlanFromModal(dateStr, btnEl) {
+      if (isClearingPlan) return;
+      isClearingPlan = true;
+
       const todayIso = getLocalDateString();
-      if (dateStr === todayIso) {
-        try {
-          localStorage.removeItem('dinnerDeciderToday');
-        } catch (e) {}
+      const isToday = (dateStr === todayIso);
+      const origText = btnEl ? btnEl.textContent : '✕';
+      if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.textContent = '…';
       }
 
       try {
-        await fetch('/api/plan/reset', {
+        const res = await fetch('/api/plan/reset', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ target_date: dateStr }),
         });
+
+        let data = null;
+        try {
+          data = await res.json();
+        } catch (e) {}
+
+        if (!res.ok) {
+          throw new Error((data && (data.detail || data.message)) || 'Failed to remove meal plan from Mealie');
+        }
+
+        if (isToday) {
+          try {
+            localStorage.removeItem('dinnerDeciderToday');
+          } catch (e) {}
+        }
+
+        hideError();
+        await loadWeekPlan();
+        if (selectedDate === dateStr) {
+          resetCurrentDateVoting();
+        }
+        showStatus(isToday ? "Tonight's meal removed from Mealie." : "Planned meal removed from Mealie.");
       } catch (err) {
         console.error('Error resetting date plan:', err);
-      }
-
-      await loadWeekPlan();
-      if (selectedDate === dateStr) {
-        resetCurrentDateVoting();
+        showError(err.message || 'Failed to remove meal plan from Mealie.');
+        if (btnEl && btnEl.isConnected) {
+          btnEl.disabled = false;
+          btnEl.textContent = origText;
+        }
+      } finally {
+        isClearingPlan = false;
       }
     }
 
@@ -3056,9 +3184,16 @@
       const clearBtn = document.getElementById('confirmClearDateBtn');
       if (clearBtn) {
         clearBtn.textContent = isToday 
-          ? '✕ Clear this dinner' 
-          : `✕ Clear ${dayName}'s dinner`;
+          ? '🗑️ Remove locked-in meal' 
+          : `🗑️ Remove ${dayName}'s meal`;
       }
+      const removePromptText = document.getElementById('confirmRemovePromptText');
+      if (removePromptText) {
+        removePromptText.textContent = isToday
+          ? 'Remove this meal from Mealie?'
+          : `Remove ${dayName}'s meal from Mealie?`;
+      }
+      cancelClearCurrentDatePlan();
 
       // External link button for Main
       const externalLink = document.getElementById('confirmExternalLink');
@@ -3737,12 +3872,32 @@
     }
 
     function showError(msg) {
+      hideStatus();
       errorMessage.textContent = msg;
       errorBanner.classList.remove('hidden');
     }
 
     function hideError() {
       errorBanner.classList.add('hidden');
+    }
+
+    function showStatus(msg) {
+      hideError();
+      if (!statusBanner || !statusMessage) return;
+      statusMessage.textContent = msg;
+      statusBanner.classList.remove('hidden');
+      if (statusBannerTimer) clearTimeout(statusBannerTimer);
+      statusBannerTimer = setTimeout(() => {
+        hideStatus();
+      }, 3500);
+    }
+
+    function hideStatus() {
+      if (statusBannerTimer) {
+        clearTimeout(statusBannerTimer);
+        statusBannerTimer = null;
+      }
+      if (statusBanner) statusBanner.classList.add('hidden');
     }
 
     function escapeHtml(str) {
